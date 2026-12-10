@@ -1,0 +1,14 @@
+# CSDL của dịch vụ AI: PostgreSQL 17 + pgvector. Chạy: docker compose up -d db
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: cjm
+      POSTGRES_PASSWORD: cjm
+      POSTGRES_DB: cjm
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:

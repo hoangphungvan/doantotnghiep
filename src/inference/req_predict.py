@@ -25,11 +25,12 @@ class Scorer:
         self.m.eval()
         self.th, self.emb = ck["thresholds"], Embedder()
 
-    def predict(self, jd, cv):
-        """jd, cv: dict trích xuất {'level', 'total_years', 'items': [...]}. Trả về dict điểm, mức, lời giải thích."""
+    def predict(self, jd, cv, emb=None):
+        """jd, cv: dict trích xuất {'level', 'total_years', 'items': [...]}; emb: nguồn vector (mặc định cache npz / BGE-M3).
+        Trả về dict điểm, mức, lời giải thích."""
         if not jd["items"] or not cv["items"]:
             raise ValueError("JD và CV đều cần ít nhất một mục trích xuất được")
-        g = build_pair_graph(cv, jd, self.emb)
+        g = build_pair_graph(cv, jd, emb or self.emb)
         from torch_geometric.data import Batch
         with torch.no_grad():
             score = float(self.m(Batch.from_data_list([g])))
