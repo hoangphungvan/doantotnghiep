@@ -1,13 +1,16 @@
 """
-Huấn luyện mô hình mức yêu cầu theo giao thức của cô:
-  - protocol 'jd'    : k-fold CHIA THEO NHÓM JD (5 fold, giống report/jd_split_eval.py); truy vấn = JD.
-  - protocol 'double': loại trừ CẢ HAI chiều (2 nhóm CV x 5 nhóm JD, giống report/double_split_eval.py); truy vấn = (ô, JD).
-Mỗi lượt: 15% JD của phần huấn luyện làm validation (dừng sớm bằng loss xếp hạng, và NDCG@10 để CHỌN cấu hình);
-tập kiểm tra chỉ được chấm một lần sau khi mô hình đã chốt. Nhiều seed.
+Huấn luyện mô hình chính (đồ thị mức yêu cầu) trên resume-job-description-fit.
 
-Chạy: python src/modeling/train_req.py <jd|double> [--seeds 5] [--configs pair,pair_skip,...]
-Ra:   report/results/req_<protocol>.csv      (cv_id, jd_id, qid, config, seed, score)  điểm trên tập kiểm tra
-      report/results/req_<protocol>_val.csv  (config, seed, fold, val_ndcg10)           để chọn cấu hình
+Giao thức đánh giá: 5 fold CHIA THEO JD (JD ở tập kiểm tra chưa từng xuất hiện khi huấn luyện); truy vấn = JD xếp hạng các CV.
+Mỗi fold: 15% JD của phần huấn luyện làm validation (dừng sớm, chọn ngưỡng 3 mức); tập kiểm tra chỉ chấm một lần. Nhiều seed.
+--final: huấn luyện MỘT mô hình trên toàn bộ dữ liệu (15% JD validation), chọn 2 ngưỡng chia 3 mức trên validation,
+         lưu models/req_model.pt để dùng khi chấm cặp mới (src/inference/req_predict.py).
+
+Chạy: python src/modeling/train_req.py [--seeds 5] [--seed0 0] [--configs main] [--tag _x]
+      python src/modeling/train_req.py --final
+Ra:   report/results/rjf_req<tag>.csv            (cv_id, jd_id, config, seed, fold, score)   điểm trên tập kiểm tra
+      report/results/rjf_req<tag>_val.csv        (cv_id, jd_id, config, seed, fold, score)   điểm trên validation (để chọn ngưỡng)
+      report/results/rjf_maxsim.csv              MaxSim mức yêu cầu (baseline không học) trên cùng đồ thị
 """
 import argparse
 import os
@@ -22,70 +25,42 @@ from torch_geometric.data import Batch
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 import config
-from src.data_collection.extract_requirements_all import load_texts
+from src.data_collection import rjf
 from src.evaluation.metrics import ndcg_at_k
-from src.extraction import requirement_extractor as R
+from src.evaluation.stats import RES
 from src.modeling.req_model import ReqGNN
-from src.representation.req_graph import DEFAULT_GRAPH, Embedder, build_pair_graph
+from src.representation.req_graph import DEFAULT_GRAPH, EMB_MODEL, M_TOP, Embedder, build_pair_graph
 
-RES = os.path.join(ROOT, "report", "results")
-os.makedirs(RES, exist_ok=True)  # report/ không nằm trong repo
-# cấu hình: tên -> (loss, tham số ReqGNN). 'bce' giữ lại làm ablation hàm mất mát.
-CONFIGS = {
-    "pair": ("pair", {}),
-    "pair_skip": ("pair", {"skip": True}),
-    "bce_skip": ("bce", {"skip": True}),
-    "pair_skip_noattn": ("pair", {"skip": True, "attn": False}),
-    "pair_skip_nospec": ("pair", {"skip": True, "spec": False}),
-    "pair_skip_mean": ("pair", {"skip": True, "agg": "mean"}),
-    # thay GNN bằng MLP trên CÙNG đặc trưng: 0 lớp truyền tin, giữ nguyên chiếu đặc trưng, điểm cạnh, max, attention, phạt
-    "pair_skip_mlp": ("pair", {"skip": True, "layers": 0}),
-    "pair_skip_L1": ("pair", {"skip": True, "layers": 1}),
-    "pair_skip_L3": ("pair", {"skip": True, "layers": 3}),
-    # hướng 2: truyền tin trên cạnh NGỮ CẢNH (MLP pair_skip_mlp không thấy được các cạnh này)
-    "pair_skip_ctx": ("pair", {"skip": True, "ctx": ("doc", "any", "spec")}),
-    "pair_skip_ctx_doc": ("pair", {"skip": True, "ctx": ("doc",)}),
-    "pair_skip_ctx_any": ("pair", {"skip": True, "ctx": ("any",)}),
-    "pair_skip_ctx_spec": ("pair", {"skip": True, "ctx": ("spec",)}),
-    # đối chứng công bằng cho ctx_spec: MLP (0 lớp) nhưng nút yêu cầu/mục được nối thẳng đặc trưng cấp độ/số năm
-    "pair_skip_mlp_specfeat": ("pair", {"skip": True, "layers": 0, "spec_feat": True}),
-    "pair_skip_specfeat": ("pair", {"skip": True, "spec_feat": True}),
-}
-# ablation quanh CẤU HÌNH CHÍNH (pair_skip_mlp_specfeat); top-m và embedding chạy bằng biến môi trường REQ_M_TOP / REQ_EMB_MODEL
+MODEL_FILE = os.path.join(config.MODEL_DIR, "req_model.pt")
+# cấu hình: tên -> (hàm mất mát, tham số ReqGNN). "main" = mô hình chính: không truyền tin (0 lớp), đường tắt cosine,
+# cấp độ/số năm nối vào vector nút. Các biến thể abl_* thay đúng MỘT thành phần để làm ablation.
 MAIN = {"skip": True, "layers": 0, "spec_feat": True}
-CONFIGS.update({
+CONFIGS = {
+    "main": ("pair", MAIN),
     "abl_nospec": ("pair", {**MAIN, "spec_feat": False, "spec": False}),   # bỏ hẳn cấp độ/số năm (đặc trưng + phạt)
     "abl_nopen": ("pair", {**MAIN, "spec": False}),                        # chỉ bỏ phần phạt đơn điệu
     "abl_noreq": ("pair", {**MAIN, "use_req": False}),                     # bỏ phân biệt bắt buộc/ưu tiên
     "abl_mean": ("pair", {**MAIN, "agg": "mean"}),                         # max -> mean
     "abl_noattn": ("pair", {**MAIN, "attn": False}),                       # attention -> trọng số đều
-    "abl_bce": ("bce", MAIN),                                              # loss pairwise -> BCE theo điểm
+    "abl_bce": ("bce", MAIN),                                              # loss xếp hạng -> BCE theo nhãn
     "abl_noskip": ("pair", {**MAIN, "skip": False}),                       # bỏ đường tắt cosine
-    "abl_L1": ("pair", {**MAIN, "layers": 1}),                             # thêm 1/2/3 lớp truyền tin GATv2
+    "abl_L1": ("pair", {**MAIN, "layers": 1}),                             # thêm 1/2 lớp truyền tin GATv2 (GNN thật sự)
     "abl_L2": ("pair", {**MAIN, "layers": 2}),
-    "abl_L3": ("pair", {**MAIN, "layers": 3}),
-})
-ABL = "pair_skip_mlp_specfeat," + ",".join(k for k in CONFIGS if k.startswith("abl_"))
+}
 
 
 def build_all(docs=None):
-    """docs: dict tùy chọn, được điền {'cv': {id: kết quả trích xuất}, 'jd': {...}} (để dựng lại đồ thị khi kiểm tra diễn giải)."""
-    cv, jd = load_texts()
-    empty = {"level": None, "total_years": None, "items": []}
-    ext = lambda t, kind: R._load().get(R._key(t, kind), empty)   # chỉ đọc cache: mọi lượt chạy dùng đúng cùng một tập cặp
-    cvx = {k: ext(t, "CV") for k, t in cv.items()}
-    jdx = {k: ext(t, "JD") for k, t in jd.items()}
-    pairs = pd.read_csv(os.path.join(config.DATA_RAW_DIR, "pairs_labeled.csv"))
+    """Đồ thị của mọi cặp trong rjf.pairs(). docs: dict tùy chọn, được điền {'cv': {id: trích xuất}, 'jd': {...}} để dựng lại / diễn giải."""
+    ps, cv, jd = rjf.pairs()
+    cvx, jdx = rjf.extracted(cv, jd)
     if docs is not None:
         docs.update(cv=cvx, jd=jdx)
     emb, gs = Embedder(), []
-    emb.encode(sorted({x["text"] for e in (*cvx.values(), *jdx.values()) for x in e["items"]}))  # mã hóa một lần (embedding mới)
-    for r in pairs.itertuples():
-        c, j = cvx[r.cv_id], jdx[r.jd_id]
-        if c["items"] and j["items"]:
-            g = build_pair_graph(c, j, emb, r.grade)
-            g.cv_id, g.jd_id, g.grade = r.cv_id, r.jd_id, int(r.grade)
-            gs.append(g)
+    emb.encode(sorted({x["text"] for e in (*cvx.values(), *jdx.values()) for x in e["items"]}))  # mã hóa một lần
+    for p in ps:
+        g = build_pair_graph(cvx[p.cv_id], jdx[p.jd_id], emb, p.grade)
+        g.cv_id, g.jd_id, g.grade = p.cv_id, p.jd_id, p.grade
+        gs.append(g)
     return gs
 
 
@@ -125,6 +100,15 @@ def jd_batches(L, k, shuffle, rng=None, key="jd_id"):
     return [Batch.from_data_list([g for j in js[i:i + k] for g in by[j]]) for i in range(0, len(js), k)]
 
 
+def scores(m, L):
+    """Điểm của mô hình cho danh sách đồ thị: [(cv_id, jd_id, điểm)]."""
+    out = []
+    with torch.no_grad():
+        for b in jd_batches(L, 16, False):
+            out += list(zip(b.cv_id, b.jd_id, m(b).tolist()))
+    return out
+
+
 def val_ndcg(m, vb, key="jd_id"):
     """NDCG@10 trung bình theo truy vấn trên validation (chỉ truy vấn có >= 2 cặp và >= 1 cặp phù hợp)."""
     by = {}
@@ -132,11 +116,13 @@ def val_ndcg(m, vb, key="jd_id"):
         for b in vb:
             for j, gr, s in zip(getattr(b, key), b.grade.tolist(), m(b).tolist()):
                 by.setdefault(j, []).append((gr, s))
-    v = [ndcg_at_k([a for a, _ in x], [s for _, s in x], 10) for x in by.values() if len(x) >= 2 and any(a >= 2 for a, _ in x)]
+    v = [ndcg_at_k([a for a, _ in x], [s for _, s in x], 10) for x in by.values() if len(x) >= 2 and any(a >= config.RELEVANT_GRADE for a, _ in x)]
     return float(np.mean(v)) if v else float("nan")
 
 
-def run(train, val, test, name, seed, dims, key="jd_id", ret_model=False):
+def run(train, val, name, seed, dims, key="jd_id"):
+    """Huấn luyện một mô hình: AdamW, tối đa 80 epoch, dừng sớm khi loss validation 12 epoch không giảm, nạp lại trạng thái tốt nhất.
+    Trả về (mô hình, NDCG@10 validation)."""
     loss_kind, kw = CONFIGS[name]
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
@@ -162,58 +148,66 @@ def run(train, val, test, name, seed, dims, key="jd_id", ret_model=False):
                 break
     m.load_state_dict(state)
     m.eval()
-    vn = val_ndcg(m, vb, key)
-    out = []
-    with torch.no_grad():
-        for b in jd_batches(test, 16, False):
-            out += list(zip(b.cv_id, b.jd_id, m(b).tolist()))
-    return (out, vn, m) if ret_model else (out, vn)
+    return m, val_ndcg(m, vb, key)
 
 
-def splits(gs, protocol):
-    """Trả về danh sách (fold_id, train_pool, test, hàm qid). Train_pool sẽ được tách tiếp 15% JD làm validation."""
-    cvs = sorted({g.cv_id for g in gs})
+def splits(gs):
+    """5 fold chia theo JD: [(fold, phần huấn luyện, tập kiểm tra)]. Cùng cách chia cho mọi phương pháp (seed 42)."""
     jds = sorted({g.jd_id for g in gs})
-    shuf = lambda ids: np.random.default_rng(42).permutation(np.array(ids))
-    if protocol == "jd":
-        fold = {j: i for i, p in enumerate(np.array_split(shuf(jds), 5)) for j in p}
-        return [(f, [g for g in gs if fold[g.jd_id] != f], [g for g in gs if fold[g.jd_id] == f]) for f in range(5)], lambda g: g.jd_id
-    cg = {c: i for i, p in enumerate(np.array_split(shuf(cvs), 2)) for c in p}
-    jg = {j: i for i, p in enumerate(np.array_split(shuf(jds), 5)) for j in p}
-    out = []
-    for a in range(2):
-        for b in range(5):
-            out.append((a * 5 + b, [g for g in gs if cg[g.cv_id] != a and jg[g.jd_id] != b],
-                        [g for g in gs if cg[g.cv_id] == a and jg[g.jd_id] == b]))
-    cell = {(g.cv_id, g.jd_id): cg[g.cv_id] * 5 + jg[g.jd_id] for g in gs}
-    return out, lambda g: f"{cell[(g.cv_id, g.jd_id)]}|{g.jd_id}"
+    fold = {j: i for i, p in enumerate(np.array_split(np.random.default_rng(42).permutation(np.array(jds)), 5)) for j in p}
+    return [(f, [g for g in gs if fold[g.jd_id] != f], [g for g in gs if fold[g.jd_id] == f]) for f in range(5)]
+
+
+def val_split(pool, seed, key="jd_id"):
+    """Tách 15% truy vấn (mặc định JD) của phần huấn luyện làm validation: (train, val)."""
+    qs = sorted({getattr(g, key) for g in pool})
+    v = set(np.random.default_rng(seed).choice(qs, size=max(1, int(0.15 * len(qs))), replace=False))
+    return [g for g in pool if getattr(g, key) not in v], [g for g in pool if getattr(g, key) in v]
+
+
+def dims_of(gs):
+    return {k: gs[0][k].x.size(1) for k in ("req", "item", "spec")}
+
+
+def final(gs, name="main", seed=0):
+    """Mô hình dùng để chấm cặp mới: huấn luyện trên mọi cặp, chọn 2 ngưỡng (3 mức) trên validation, lưu models/req_model.pt."""
+    from src.evaluation.calibrate_thresholds import fit_thresholds
+    tr, va = val_split(gs, seed)
+    m, vn = run(tr, va, name, seed, dims_of(gs))
+    s = {(c, j): x for c, j, x in scores(m, va)}
+    th, f1 = fit_thresholds(np.array([s[(g.cv_id, g.jd_id)] for g in va]), np.array([g.grade for g in va]))
+    os.makedirs(config.MODEL_DIR, exist_ok=True)
+    torch.save({"state": m.state_dict(), "kw": CONFIGS[name][1], "dims": dims_of(gs), "thresholds": th,
+                "emb_model": EMB_MODEL, "m_top": M_TOP, "val_ndcg10": vn, "val_macro_f1": f1}, MODEL_FILE)
+    print(f"đã lưu {MODEL_FILE}: val NDCG@10 {vn:.3f}, ngưỡng {[round(t, 3) for t in th]}, macro-F1 validation {f1:.3f}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("protocol", choices=["jd", "double"])
     ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--seed0", type=int, default=0, help="seed đầu tiên (để chạy song song nhiều tiến trình, mỗi tiến trình một seed)")
+    ap.add_argument("--configs", default="main")
     ap.add_argument("--tag", default="")
-    ap.add_argument("--configs", default=",".join(CONFIGS))
+    ap.add_argument("--final", action="store_true", help="chỉ huấn luyện và lưu mô hình dùng để chấm cặp mới")
     a = ap.parse_args()
     gs = build_all()
-    dims = {k: gs[0][k].x.size(1) for k in ("req", "item", "spec")}
-    folds, qf = splits(gs, a.protocol)
+    print(f"{len(gs)} cặp, {len({g.cv_id for g in gs})} CV, {len({g.jd_id for g in gs})} JD", flush=True)
+    if a.final:
+        sys.exit(final(gs))
+    os.makedirs(RES, exist_ok=True)
+    if DEFAULT_GRAPH and a.seed0 == 0:                     # một tiến trình ghi là đủ (các mảnh chạy song song dùng chung đồ thị)
+        pd.DataFrame([(g.cv_id, g.jd_id, maxsim_req(g)) for g in gs], columns=["cv_id", "jd_id", "maxsim_req"]).to_csv(
+            os.path.join(RES, "rjf_maxsim.csv"), index=False)
+    cols = ["cv_id", "jd_id", "config", "seed", "fold", "score"]
     rows, vrows = [], []
     for name in a.configs.split(","):
-        for seed in range(a.seeds):
-            for f, pool, test in folds:
-                js = sorted({g.jd_id for g in pool})
-                vj = set(np.random.default_rng(seed).choice(js, size=max(1, int(0.15 * len(js))), replace=False))
-                tr, va = [g for g in pool if g.jd_id not in vj], [g for g in pool if g.jd_id in vj]
-                out, vn = run(tr, va, test, name, seed, dims)
-                vrows.append((name, seed, f, vn))
-                q = {(g.cv_id, g.jd_id): qf(g) for g in test}
-                rows += [(c, j, q[(c, j)], name, seed, s) for c, j, s in out]
-            print("xong", name, "seed", seed, flush=True)
-        pd.DataFrame(rows, columns=["cv_id", "jd_id", "qid", "config", "seed", "score"]).to_csv(os.path.join(RES, f"req_{a.protocol}{a.tag}.csv"), index=False)
-        pd.DataFrame(vrows, columns=["config", "seed", "fold", "val_ndcg10"]).to_csv(os.path.join(RES, f"req_{a.protocol}{a.tag}_val.csv"), index=False)
-    ms = pd.DataFrame([(g.cv_id, g.jd_id, maxsim_req(g)) for g in gs], columns=["cv_id", "jd_id", "maxsim_req"])
-    # biến thể đồ thị (top-m/embedding/ESCO) ghi MaxSim riêng theo tag, không ghi đè baseline MaxSim chính
-    ms.to_csv(os.path.join(RES, "maxsim_req.csv" if DEFAULT_GRAPH else f"maxsim_req_{a.protocol}{a.tag}.csv"), index=False)
+        for seed in range(a.seed0, a.seed0 + a.seeds):
+            for f, pool, test in splits(gs):
+                tr, va = val_split(pool, seed)
+                m, vn = run(tr, va, name, seed, dims_of(gs))
+                rows += [(c, j, name, seed, f, s) for c, j, s in scores(m, test)]
+                vrows += [(c, j, name, seed, f, s) for c, j, s in scores(m, va)]
+                print(f"  {name} seed {seed} fold {f}: val NDCG@10 {vn:.3f}", flush=True)
+            pd.DataFrame(rows, columns=cols).to_csv(os.path.join(RES, f"rjf_req{a.tag}.csv"), index=False)       # ghi sau mỗi seed
+            pd.DataFrame(vrows, columns=cols).to_csv(os.path.join(RES, f"rjf_req{a.tag}_val.csv"), index=False)
     print("đã lưu")

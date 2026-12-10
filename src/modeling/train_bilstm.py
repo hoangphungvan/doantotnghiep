@@ -6,8 +6,8 @@ Baseline BiLSTM (nhận xét của cô: "MLP và BiLSTM"): bộ so khớp văn b
    điểm = MLP([u, v, |u - v|, u * v]).
  - Loss xếp hạng RankNet theo từng JD (pair_loss, cùng loss với mô hình chính), AdamW lr 1e-3, batch = 2 JD, tối đa 20 epoch.
  - Cùng tập cặp, fold, cách tách 15% JD validation, seed như mô hình chính / ConFit; epoch tốt nhất chọn bằng NDCG@10 validation.
-Chạy: python src/modeling/train_bilstm.py <jd|double|ext> [--seeds 5] [--epochs 20]   (GPU Kaggle: notebooks/kaggle_bilstm.ipynb)
-Ra:   report/results/bilstm_<protocol><tag>.csv (cv_id, jd_id, qid, seed, score), bilstm_<protocol><tag>_val.csv
+Chạy (GPU): python src/modeling/train_bilstm.py [--seeds 5] [--epochs 20]
+Ra:   report/results/rjf_bilstm<tag>.csv (cv_id, jd_id, seed, fold, score), rjf_bilstm<tag>_val.csv
 """
 import argparse
 import os
@@ -24,8 +24,9 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence, pad_se
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.stdout.reconfigure(encoding="utf-8")
-from src.modeling.train_confit import RES, pairs_ext, pairs_used, val_ndcg
-from src.modeling.train_req import pair_loss, splits
+from src.data_collection import rjf
+from src.modeling.train_confit import RES, val_ndcg
+from src.modeling.train_req import pair_loss, splits, val_split
 
 
 class BiLSTM(nn.Module):
@@ -116,7 +117,6 @@ assert torch.allclose(_m.enc([_a, _b])[1], _m.enc([_b])[0], atol=1e-5)
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("protocol", choices=["jd", "double", "ext"])
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--seed0", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=20)
@@ -129,20 +129,18 @@ if __name__ == "__main__":
     ap.add_argument("--tag", default="")
     ap.add_argument("--max-folds", type=int, default=0, help="chỉ để chạy thử nhanh")
     a = ap.parse_args()
-    gs, cv, jd = pairs_ext() if a.protocol == "ext" else pairs_used()
-    folds, qf = splits(gs, "jd" if a.protocol == "ext" else a.protocol)
+    gs, cv, jd = rjf.pairs()
+    os.makedirs(RES, exist_ok=True)
     emb, pad, ids = load_tok(a.model, a.maxlen, {**{"C" + k: v for k, v in cv.items()}, **{"J" + k: v for k, v in jd.items()}})
     print(len(gs), "cặp;", a.device, flush=True)
     rows, vrows = [], []
     for seed in range(a.seed0, a.seed0 + a.seeds):
-        for f, pool, test in folds[:a.max_folds or None]:
-            js = sorted({g.jd_id for g in pool})
-            vj = set(np.random.default_rng(seed).choice(js, size=max(1, int(0.15 * len(js))), replace=False))
-            v, ep, sc = train_fold([g for g in pool if g.jd_id not in vj], [g for g in pool if g.jd_id in vj], test, emb, pad, ids, a, seed)
+        for f, pool, test in splits(gs)[:a.max_folds or None]:
+            v, ep, sc = train_fold(*val_split(pool, seed), test, emb, pad, ids, a, seed)
             vrows.append((seed, f, v, ep))
-            rows += [(g.cv_id, g.jd_id, qf(g), seed, sc[(g.cv_id, g.jd_id)]) for g in test]
+            rows += [(g.cv_id, g.jd_id, seed, f, sc[(g.cv_id, g.jd_id)]) for g in test]
             print(f"  seed {seed} fold {f}: val={v:.4f} (epoch {ep})", flush=True)
-            out = os.path.join(RES, f"bilstm_{a.protocol}{a.tag}")       # ghi sau mỗi fold
-            pd.DataFrame(rows, columns=["cv_id", "jd_id", "qid", "seed", "score"]).to_csv(out + ".csv", index=False)
+            out = os.path.join(RES, f"rjf_bilstm{a.tag}")                 # ghi sau mỗi fold
+            pd.DataFrame(rows, columns=["cv_id", "jd_id", "seed", "fold", "score"]).to_csv(out + ".csv", index=False)
             pd.DataFrame(vrows, columns=["seed", "fold", "val_ndcg10", "epoch"]).to_csv(out + "_val.csv", index=False)
     print("xong")

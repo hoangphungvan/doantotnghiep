@@ -4,16 +4,13 @@ Baseline ConFit (nhận xét của cô): bi-encoder tinh chỉnh bằng học t�
  - Batch không lặp JD/CV; các CV trong batch đã biết là phù hợp (nhãn >= 2) với JD neo bị che khỏi mẫu âm (tránh âm giả).
  - Cùng fold, cùng cách tách 15% JD làm validation, cùng seed với mô hình chính (src/modeling/train_req.py).
    Epoch tốt nhất (kể cả epoch 0 = chưa tinh chỉnh) chọn bằng NDCG@10 trên validation.
-Chạy: python src/modeling/train_confit.py <jd|double|ext> [--seeds 5] [--epochs 3] [--maxlen 256] [--model ...]
-      ext = resume-job-fit (cnamuangtoun), cùng fold với train_ext.py --protocol jd (gộp train+test, 5 fold theo JD)
-      Trên GPU (Kaggle): notebooks/kaggle_confit.ipynb, dùng --maxlen 512
-Ra:   report/results/confit_<protocol><tag>.csv (cv_id, jd_id, qid, seed, score), confit_<protocol><tag>_val.csv
+Chạy (GPU): python src/modeling/train_confit.py [--seeds 5] [--epochs 3] [--maxlen 512]
+Ra:   report/results/rjf_confit<tag>.csv (cv_id, jd_id, seed, fold, score), rjf_confit<tag>_val.csv
 """
 import argparse
 import os
 import sys
 import time
-from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -23,38 +20,10 @@ import torch.nn.functional as F
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 sys.stdout.reconfigure(encoding="utf-8")
-import config
-from src.data_collection.extract_requirements_all import load_texts
+from src.data_collection import rjf
 from src.evaluation.metrics import ndcg_at_k
-from src.extraction import requirement_extractor as R
-from src.modeling.train_req import splits
-
-RES = os.path.join(ROOT, "report", "results")
-os.makedirs(RES, exist_ok=True)  # report/ không nằm trong repo
-
-
-def pairs_used():
-    """Đúng tập cặp mà build_all() dùng (cả hai phía trích xuất được mục), để fold trùng khớp với mô hình chính."""
-    cv, jd = load_texts()
-    C = R._load()
-    ok = lambda t, k: bool(C.get(R._key(t, k), {}).get("items"))
-    P = pd.read_csv(os.path.join(config.DATA_RAW_DIR, "pairs_labeled.csv"))
-    P = P[[ok(cv[c], "CV") and ok(jd[j], "JD") for c, j in zip(P.cv_id, P.jd_id)]]
-    return [SimpleNamespace(cv_id=c, jd_id=j, grade=int(y)) for c, j, y in zip(P.cv_id, P.jd_id, P.grade)], cv, jd
-
-
-def pairs_ext():
-    """Đúng tập cặp của train_ext.py --protocol jd: train rồi test gốc, cả hai phía trích xuất được mục, cặp trùng giữ lần đầu."""
-    from src.modeling.train_ext import load, sid
-    d, C = load(), R._load()
-    ok = lambda t, k: bool((C.get(R._key(t, k)) or {}).get("items"))
-    gs, seen, cv, jd = [], set(), {}, {}
-    for r in pd.concat([d["train"], d["test"]]).itertuples():
-        if ok(r.resume_text, "CV") and ok(r.job_description_text, "JD") and (r.cv_id, r.jd_id) not in seen:
-            seen.add((r.cv_id, r.jd_id))
-            gs.append(SimpleNamespace(cv_id=r.cv_id, jd_id=r.jd_id, grade=int(r.grade)))
-            cv[r.cv_id], jd[r.jd_id] = r.resume_text, r.job_description_text
-    return gs, cv, jd
+from src.evaluation.stats import RES
+from src.modeling.train_req import splits, val_split
 
 
 def batches(trip, bs, rng):
@@ -139,7 +108,6 @@ def train_fold(tr, va, test, cv, jd, a, seed):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("protocol", choices=["jd", "double", "ext"])
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--seed0", type=int, default=0, help="seed đầu tiên (chạy thêm seed mà không lặp lại)")
     ap.add_argument("--epochs", type=int, default=3)
@@ -151,19 +119,17 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
-    gs, cv, jd = pairs_ext() if a.protocol == "ext" else pairs_used()
-    folds, qf = splits(gs, "jd" if a.protocol == "ext" else a.protocol)
+    gs, cv, jd = rjf.pairs()
+    os.makedirs(RES, exist_ok=True)
     print(len(gs), "cặp", flush=True)
     rows, vrows = [], []
     for seed in range(a.seed0, a.seed0 + a.seeds):
-        for f, pool, test in folds:
-            js = sorted({g.jd_id for g in pool})
-            vj = set(np.random.default_rng(seed).choice(js, size=max(1, int(0.15 * len(js))), replace=False))
-            v, ep, sc = train_fold([g for g in pool if g.jd_id not in vj], [g for g in pool if g.jd_id in vj], test, cv, jd, a, seed)
+        for f, pool, test in splits(gs):
+            v, ep, sc = train_fold(*val_split(pool, seed), test, cv, jd, a, seed)
             vrows.append((seed, f, v, ep))
-            rows += [(g.cv_id, g.jd_id, qf(g), seed, sc[(g.cv_id, g.jd_id)]) for g in test]
+            rows += [(g.cv_id, g.jd_id, seed, f, sc[(g.cv_id, g.jd_id)]) for g in test]
             print(f"  seed {seed} fold {f}: val={v:.4f} (epoch {ep})", flush=True)
-            out = os.path.join(RES, f"confit_{a.protocol}{a.tag}")       # ghi sau mỗi fold để dừng giữa chừng không mất kết quả
-            pd.DataFrame(rows, columns=["cv_id", "jd_id", "qid", "seed", "score"]).to_csv(out + ".csv", index=False)
+            out = os.path.join(RES, f"rjf_confit{a.tag}")                 # ghi sau mỗi fold để dừng giữa chừng không mất kết quả
+            pd.DataFrame(rows, columns=["cv_id", "jd_id", "seed", "fold", "score"]).to_csv(out + ".csv", index=False)
             pd.DataFrame(vrows, columns=["seed", "fold", "val_ndcg10", "epoch"]).to_csv(out + "_val.csv", index=False)
     print("xong")

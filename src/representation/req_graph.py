@@ -8,7 +8,6 @@ Nút:
 Cạnh:
   (req -match-> item) và chiều ngược: nối yêu cầu với mục CV CÙNG LOẠI, thuộc tính = cosine; mỗi yêu cầu chỉ giữ top-m (M_TOP)
   (spec -cmp-> spec): JD→CV cho cấp độ và cho số năm; thuộc tính = [chênh JD−CV, max(0, JD−CV)] để phạt khi CV thấp hơn JD
-Chuẩn hóa ESCO (tùy chọn, REQ_ESCO=<ngưỡng>): xem src/representation/esco.py.
 Embedding: mô hình đa ngữ mạnh hơn MiniLM (mặc định BAAI/bge-m3), cache theo văn bản trong data/cache/req_emb_<tên>.npz.
 """
 
@@ -21,12 +20,10 @@ from torch_geometric.data import HeteroData
 
 import config
 from src.extraction.requirement_extractor import ITEM_TYPES, LEVELS
-from src.representation.esco import esco_text
 
 EMB_MODEL = os.getenv("REQ_EMB_MODEL", "BAAI/bge-m3")
 M_TOP = int(os.getenv("REQ_M_TOP", "3"))     # ablation top-m: đặt biến môi trường trước khi import
-ESCO_TAU = float(os.getenv("REQ_ESCO", "0"))  # > 0: thay mục hard/soft skill bằng nhãn ESCO khi độ giống >= ngưỡng (src/representation/esco.py)
-DEFAULT_GRAPH = "REQ_M_TOP" not in os.environ and "REQ_EMB_MODEL" not in os.environ and not ESCO_TAU
+DEFAULT_GRAPH = "REQ_M_TOP" not in os.environ and "REQ_EMB_MODEL" not in os.environ
 YEAR_SCALE = 10.0
 _model = None
 _store = None
@@ -74,8 +71,7 @@ def _spec(kind, side, val, scale):
 def build_pair_graph(cv: dict, jd: dict, emb: Embedder, grade=None, m_top: int = M_TOP) -> HeteroData:
     """cv, jd: kết quả extract_requirements. Mỗi bên cần ≥1 mục."""
     ri, ci = jd["items"], cv["items"]
-    txt = (lambda x: esco_text(x["text"], x["type"], ESCO_TAU, EMB_MODEL)) if ESCO_TAU else (lambda x: x["text"])
-    er, ec = emb.encode([txt(x) for x in ri]), emb.encode([txt(x) for x in ci])
+    er, ec = emb.encode([x["text"] for x in ri]), emb.encode([x["text"] for x in ci])
     d = HeteroData()
     d["req"].x = torch.from_numpy(np.hstack([er, np.stack([np.concatenate([_onehot(x["type"]), [float(x["required"]), (x["years"] or 0) / YEAR_SCALE]]) for x in ri]).astype(np.float32)]))
     d["item"].x = torch.from_numpy(np.hstack([ec, np.stack([np.concatenate([_onehot(x["type"]), [(x["years"] or 0) / YEAR_SCALE]]) for x in ci]).astype(np.float32)]))
@@ -94,29 +90,6 @@ def build_pair_graph(cv: dict, jd: dict, emb: Embedder, grade=None, m_top: int =
     ea = torch.tensor(w, dtype=torch.float32).reshape(-1, 1)
     d["req", "match", "item"].edge_index, d["req", "match", "item"].edge_attr = ei, ea
     d["item", "rev_match", "req"].edge_index, d["item", "rev_match", "req"].edge_attr = ei.flip(0), ea
-
-    # Cạnh NGỮ CẢNH (chỉ mô hình ctx dùng; coverage vẫn tính trên 'match'): thông tin mà điểm từng cạnh đơn lẻ không thấy được.
-    def put(rel, s, t, a):
-        d[rel].edge_index = torch.tensor([s, t], dtype=torch.long).reshape(2, -1)
-        d[rel].edge_attr = torch.tensor(a, dtype=torch.float32).reshape(-1, 1)
-
-    def within(e, k=3):                                   # top-k láng giềng cosine trong cùng văn bản (không tự nối)
-        s, t, a = [], [], []
-        S = e @ e.T
-        for i in range(len(e)):
-            for j in [j for j in np.argsort(-S[i]) if j != i][:k]:
-                s.append(int(j)), t.append(i), a.append(float(S[i, j]))
-        return s, t, a
-    put(("req", "ctx", "req"), *within(er))
-    put(("item", "ctx", "item"), *within(ec))
-    s, t, a = [], [], []                                  # bằng chứng khác loại: top-m mục CV bất kể loại
-    for r in range(len(ri)):
-        for k in np.argsort(-sim[r])[:m_top]:
-            s.append(r), t.append(int(k)), a.append(float(sim[r, k]))
-    put(("req", "any", "item"), s, t, a)
-    put(("item", "rev_any", "req"), t, s, a)
-    put(("spec", "jd_ctx", "req"), [0] * len(ri) + [2] * len(ri), list(range(len(ri))) * 2, [1.0] * (2 * len(ri)))
-    put(("spec", "cv_ctx", "item"), [1] * len(ci) + [3] * len(ci), list(range(len(ci))) * 2, [1.0] * (2 * len(ci)))
 
     gap = lambda j, c: 0.0 if j is None or c is None else (j - c)
     gl, gy = gap(jl, cl) / (len(LEVELS) - 1), gap(jy, cy) / YEAR_SCALE

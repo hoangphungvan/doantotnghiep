@@ -51,14 +51,13 @@ SEMANTIC_MATCH_THRESHOLD = 0.75
 # Dùng cho ranking metrics (NDCG@K, MRR, Recall@K).
 # Model output sigmoid score trong [0,1]; target train = grade / NUM_GRADES.
 # ---------------------------------------------------------------------------
-NUM_GRADES = 3
+NUM_GRADES = 2   # 3 mức như nhãn của resume-job-description-fit
 GRADE_LABELS = {
-    0: "Không phù hợp",
-    1: "Liên quan ngành",
-    2: "Phù hợp một phần",
-    3: "Phù hợp tốt",
+    0: "Không phù hợp (No Fit)",
+    1: "Có tiềm năng (Potential Fit)",
+    2: "Phù hợp (Good Fit)",
 }
-# Ngưỡng grade coi là "relevant" khi tính Recall@K / MRR
+# Ngưỡng grade coi là "relevant" khi tính NDCG (truy vấn đủ điều kiện) / Recall@K / MRR
 RELEVANT_GRADE = 2
 # Các giá trị K để báo cáo NDCG@K / Recall@K
 RANKING_KS = [1, 3, 5, 10]

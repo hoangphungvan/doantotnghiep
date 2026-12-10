@@ -2,11 +2,10 @@
 Ranking metrics cho Candidate-Job Matching: NDCG@K, MRR, Recall@K.
 
 Nhãn là mức độ phù hợp (graded relevance) theo thang 0..config.NUM_GRADES:
-    0 = Không phù hợp, 1 = Liên quan ngành,
-    2 = Phù hợp một phần, 3 = Phù hợp tốt
+    0 = No Fit, 1 = Potential Fit, 2 = Good Fit (resume-job-description-fit)
 
-Mỗi "query" là một CV (hoặc một JD); model chấm điểm liên tục cho các JD
-của query đó và xếp hạng. Các metric được tính per-query rồi lấy trung bình.
+Mỗi "truy vấn" là một JD; mô hình chấm điểm các CV của JD đó và xếp hạng.
+Các độ đo tính theo từng truy vấn rồi lấy trung bình.
 
 - NDCG@K  : dùng graded gain 2^grade - 1, discount log2(rank+1)
 - Recall@K: tỉ lệ JD "relevant" (grade >= RELEVANT_GRADE) nằm trong top-K

@@ -16,9 +16,8 @@ def mlp(i, h, o):
 
 
 class ReqGNN(nn.Module):
-    def __init__(self, dims, hidden=64, layers=2, agg="max", attn=True, spec=True, skip=False, ctx=(), spec_feat=False, use_req=True):
-        """ctx: nhóm cạnh ngữ cảnh thêm vào truyền tin: 'doc' (yêu cầu–yêu cầu, mục–mục), 'any' (khớp khác loại), 'spec' (cấp độ/số năm → nút).
-        spec_feat: đối chứng KHÔNG truyền tin cho 'spec': nối thẳng đặc trưng cấp độ/số năm của JD vào mỗi yêu cầu, của CV vào mỗi mục."""
+    def __init__(self, dims, hidden=64, layers=2, agg="max", attn=True, spec=True, skip=False, spec_feat=False, use_req=True):
+        """layers: số lớp truyền tin GATv2 (mô hình chính: 0). spec_feat: nối đặc trưng cấp độ/số năm của JD vào mỗi yêu cầu, của CV vào mỗi mục."""
         super().__init__()
         self.agg, self.attn, self.spec, self.skip, self.H, self.spec_feat, self.use_req = agg, attn, spec, skip, hidden, spec_feat, use_req
         if spec_feat:
@@ -26,9 +25,6 @@ class ReqGNN(nn.Module):
         self.proj = nn.ModuleDict({k: nn.Sequential(nn.Linear(d, hidden), nn.LayerNorm(hidden), nn.ReLU()) for k, d in dims.items()})
         g = lambda e: GATv2Conv(hidden, hidden, heads=2, concat=False, edge_dim=e, add_self_loops=False)
         rels = [("req", "match", "item"), ("item", "rev_match", "req")]
-        groups = {"doc": [("req", "ctx", "req"), ("item", "ctx", "item")], "any": [("req", "any", "item"), ("item", "rev_any", "req")],
-                  "spec": [("spec", "jd_ctx", "req"), ("spec", "cv_ctx", "item")]}
-        rels += [r for c in ctx for r in groups[c]]
         self.convs = nn.ModuleList([HeteroConv({**{r: g(1) for r in rels}, ("spec", "cmp", "spec"): g(2)}, aggr="sum") for _ in range(layers)])
         self.edge_mlp = mlp(3 * hidden + 1, hidden, 1)
         self.w_mlp = mlp(hidden + 1, hidden, 1)          # +1: cờ bắt buộc/ưu tiên
@@ -56,9 +52,6 @@ class ReqGNN(nn.Module):
         s = self.edge_mlp(torch.cat([h["req"][ei[0]], h["item"][ei[1]], h["req"][ei[0]] * h["item"][ei[1]], cos], 1)).squeeze(-1)
         if self.skip:
             s = s + self.sc * (cos.squeeze(-1) - self.c0)
-        m = getattr(self, "edge_mask", None)              # mặt nạ cạnh khớp trong [0,1] (GNNExplainer, report/b_gnnexplainer.py); 0 = bỏ cạnh
-        if m is not None:
-            s = m * s + (1 - m) * -4.0                    # -4: cùng giá trị với yêu cầu không có mục khớp
         n = h["req"].size(0)
         c = scatter(s, ei[0], 0, dim_size=n, reduce="max" if self.agg == "max" else "mean")
         c = torch.where(torch.bincount(ei[0], minlength=n) > 0, c, torch.full_like(c, -4.0))  # yêu cầu không có mục cùng loại
