@@ -16,8 +16,9 @@ def mlp(i, h, o):
 
 
 class ReqGNN(nn.Module):
-    def __init__(self, dims, hidden=64, layers=2, agg="max", attn=True, spec=True, skip=False, spec_feat=False, use_req=True):
-        """layers: số lớp truyền tin GATv2 (mô hình chính: 1). spec_feat: nối đặc trưng cấp độ/số năm của JD vào mỗi yêu cầu, của CV vào mỗi mục."""
+    def __init__(self, dims, hidden=64, layers=2, agg="max", attn=True, spec=True, skip=False, spec_feat=False, use_req=True, gate=False):
+        """layers: số lớp truyền tin GATv2 (mô hình chính: 1). gate: nhân phần truyền tin với cổng học được, khởi tạo 0
+        (ReZero): lúc đầu mô hình = bản 0 lớp, chỉ dùng truyền tin khi nó giúp giảm loss. spec_feat: nối đặc trưng cấp độ/số năm của JD vào mỗi yêu cầu, của CV vào mỗi mục."""
         super().__init__()
         self.agg, self.attn, self.spec, self.skip, self.H, self.spec_feat, self.use_req = agg, attn, spec, skip, hidden, spec_feat, use_req
         if spec_feat:
@@ -26,6 +27,7 @@ class ReqGNN(nn.Module):
         g = lambda e: GATv2Conv(hidden, hidden, heads=2, concat=False, edge_dim=e, add_self_loops=False)
         rels = [("req", "match", "item"), ("item", "rev_match", "req")]
         self.convs = nn.ModuleList([HeteroConv({**{r: g(1) for r in rels}, ("spec", "cmp", "spec"): g(2)}, aggr="sum") for _ in range(layers)])
+        self.gate = nn.Parameter(torch.zeros(layers)) if gate else None
         self.edge_mlp = mlp(3 * hidden + 1, hidden, 1)
         self.w_mlp = mlp(hidden + 1, hidden, 1)          # +1: cờ bắt buộc/ưu tiên
         if skip:                                           # đường tắt cosine: bắt đầu từ MaxSim, MLP chỉ hiệu chỉnh
@@ -45,9 +47,10 @@ class ReqGNN(nn.Module):
             x["req"] = torch.cat([x["req"], sp[:, [0, 2]].flatten(1)[d["req"].batch]], 1)
             x["item"] = torch.cat([x["item"], sp[:, [1, 3]].flatten(1)[d["item"].batch]], 1)
         h = {k: self.proj[k](x[k]) for k in self.proj}
-        for conv in self.convs:
+        for i, conv in enumerate(self.convs):
             o = conv(h, {t: d[t].edge_index for t in d.edge_types}, edge_attr_dict={t: d[t].edge_attr for t in d.edge_types})
-            h = {k: F.relu(o[k]) + h[k] if k in o else h[k] for k in h}
+            g = 1.0 if self.gate is None else self.gate[i]
+            h = {k: g * F.relu(o[k]) + h[k] if k in o else h[k] for k in h}
         ei, cos = d["req", "match", "item"].edge_index, d["req", "match", "item"].edge_attr
         s = self.edge_mlp(torch.cat([h["req"][ei[0]], h["item"][ei[1]], h["req"][ei[0]] * h["item"][ei[1]], cos], 1)).squeeze(-1)
         if self.skip:

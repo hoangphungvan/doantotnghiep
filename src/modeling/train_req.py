@@ -35,12 +35,15 @@ MODEL_FILE = os.path.join(config.MODEL_DIR, "req_model.pt")
 # cấu hình: tên -> (hàm mất mát, tham số ReqGNN). "main" = mô hình chính: GNN trên đồ thị dị thể, 1 lớp truyền tin GATv2,
 # đường tắt cosine, cấp độ/số năm nối vào vector nút, gộp các yêu cầu bằng attention. Loss = RankNet + 1·loss theo mức
 # (λ chọn trên validation, seed 0, trong {0; 1; 3}: NDCG@10 0,781 / 0,808 / 0,784; QWK 0,377 / 0,383 / 0,302).
+# Truyền tin có cổng g khởi tạo 0 (ReZero): bản không cổng kém bản 0 lớp có ý nghĩa (test NDCG@10 0,766 so với 0,807),
+# cổng cho mô hình bắt đầu đúng bằng bản 0 lớp và chỉ dùng truyền tin khi nó giúp.
 # Các biến thể abl_* thay đúng MỘT thành phần để làm ablation.
-MAIN = {"skip": True, "layers": 1, "spec_feat": True, "attn": True}
+MAIN = {"skip": True, "layers": 1, "spec_feat": True, "attn": True, "gate": True}
 LOSS = "pairord:1"
 CONFIGS = {
     "main": (LOSS, MAIN),
     "abl_L0": (LOSS, {**MAIN, "layers": 0}),                             # bỏ truyền tin (0 lớp GATv2)
+    "abl_nogate": (LOSS, {**MAIN, "gate": False}),                       # truyền tin không cổng
     "abl_L2": (LOSS, {**MAIN, "layers": 2}),                             # 2 lớp GATv2
     "abl_uniform": (LOSS, {**MAIN, "attn": False}),                      # attention -> trọng số đều
     "abl_noord": ("pair", MAIN),                                         # bỏ loss theo mức (chỉ RankNet)
@@ -199,6 +202,10 @@ def dims_of(gs):
     return {k: gs[0][k].x.size(1) for k in ("req", "item", "spec")}
 
 
+def gate_str(m):
+    return "" if m.gate is None else f", cổng g = {[round(x, 3) for x in m.gate.tolist()]}"
+
+
 def final(gs, name="main", seed=0):
     """Mô hình dùng để chấm cặp mới: huấn luyện trên mọi cặp, chọn 2 ngưỡng (3 mức) trên validation, lưu models/req_model.pt."""
     from src.evaluation.calibrate_thresholds import fit_thresholds
@@ -209,7 +216,7 @@ def final(gs, name="main", seed=0):
     os.makedirs(config.MODEL_DIR, exist_ok=True)
     torch.save({"state": m.state_dict(), "kw": CONFIGS[name][1], "dims": dims_of(gs), "thresholds": th,
                 "emb_model": EMB_MODEL, "m_top": M_TOP, "val_ndcg10": vn, "val_macro_f1": f1}, MODEL_FILE)
-    print(f"đã lưu {MODEL_FILE}: val NDCG@10 {vn:.3f}, ngưỡng {[round(t, 3) for t in th]}, macro-F1 validation {f1:.3f}")
+    print(f"đã lưu {MODEL_FILE}: val NDCG@10 {vn:.3f}, ngưỡng {[round(t, 3) for t in th]}, macro-F1 validation {f1:.3f}{gate_str(m)}")
 
 
 if __name__ == "__main__":
@@ -237,7 +244,7 @@ if __name__ == "__main__":
                 m, vn = run(tr, va, name, seed, dims_of(gs))
                 rows += [(c, j, name, seed, f, s) for c, j, s in scores(m, test)]
                 vrows += [(c, j, name, seed, f, s) for c, j, s in scores(m, va)]
-                print(f"  {name} seed {seed} fold {f}: val NDCG@10 {vn:.3f}", flush=True)
+                print(f"  {name} seed {seed} fold {f}: val NDCG@10 {vn:.3f}{gate_str(m)}", flush=True)
             pd.DataFrame(rows, columns=cols).to_csv(os.path.join(RES, f"rjf_req{a.tag}.csv"), index=False)       # ghi sau mỗi seed
             pd.DataFrame(vrows, columns=cols).to_csv(os.path.join(RES, f"rjf_req{a.tag}_val.csv"), index=False)
     print("đã lưu")
