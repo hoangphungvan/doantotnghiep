@@ -20,9 +20,10 @@ from src.data_collection import rjf
 from src.evaluation.metrics import ndcg_at_k
 from src.evaluation.stats import RES, load_runs, paired_boot
 
-NAME = {"abl_nospec": "Bỏ cấp độ/số năm (đặc trưng + phạt)", "abl_nopen": "Bỏ phạt đơn điệu cấp độ/số năm",
-        "abl_noreq": "Bỏ phân biệt bắt buộc/ưu tiên", "abl_mean": "max → mean", "abl_noattn": "attention → trọng số đều",
-        "abl_bce": "loss xếp hạng → BCE", "abl_noskip": "Bỏ đường tắt cosine", "abl_L1": "+1 lớp GATv2", "abl_L2": "+2 lớp GATv2",
+NAME = {"abl_L0": "Bỏ truyền tin (0 lớp GATv2)", "abl_L2": "2 lớp GATv2", "abl_uniform": "attention → trọng số đều",
+        "abl_noord": "Bỏ loss theo mức (chỉ RankNet)", "abl_bce": "loss → BCE theo nhãn",
+        "abl_nospec": "Bỏ cấp độ/số năm (đặc trưng + phạt)", "abl_nopen": "Bỏ phạt đơn điệu cấp độ/số năm",
+        "abl_noreq": "Bỏ phân biệt bắt buộc/ưu tiên", "abl_mean": "max → mean", "abl_noskip": "Bỏ đường tắt cosine",
         "m1": "top-m = 1", "m5": "top-m = 5"}
 
 parts = [load_runs("rjf_req")]

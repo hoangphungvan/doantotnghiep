@@ -32,20 +32,24 @@ from src.modeling.req_model import ReqGNN
 from src.representation.req_graph import DEFAULT_GRAPH, EMB_MODEL, M_TOP, Embedder, build_pair_graph
 
 MODEL_FILE = os.path.join(config.MODEL_DIR, "req_model.pt")
-# cấu hình: tên -> (hàm mất mát, tham số ReqGNN). "main" = mô hình chính: không truyền tin (0 lớp), đường tắt cosine,
-# cấp độ/số năm nối vào vector nút. Các biến thể abl_* thay đúng MỘT thành phần để làm ablation.
-MAIN = {"skip": True, "layers": 0, "spec_feat": True}
+# cấu hình: tên -> (hàm mất mát, tham số ReqGNN). "main" = mô hình chính: GNN trên đồ thị dị thể, 1 lớp truyền tin GATv2,
+# đường tắt cosine, cấp độ/số năm nối vào vector nút, gộp các yêu cầu bằng attention. Loss = RankNet + 1·loss theo mức
+# (λ chọn trên validation, seed 0, trong {0; 1; 3}: NDCG@10 0,781 / 0,808 / 0,784; QWK 0,377 / 0,383 / 0,302).
+# Các biến thể abl_* thay đúng MỘT thành phần để làm ablation.
+MAIN = {"skip": True, "layers": 1, "spec_feat": True, "attn": True}
+LOSS = "pairord:1"
 CONFIGS = {
-    "main": ("pair", MAIN),
-    "abl_nospec": ("pair", {**MAIN, "spec_feat": False, "spec": False}),   # bỏ hẳn cấp độ/số năm (đặc trưng + phạt)
-    "abl_nopen": ("pair", {**MAIN, "spec": False}),                        # chỉ bỏ phần phạt đơn điệu
-    "abl_noreq": ("pair", {**MAIN, "use_req": False}),                     # bỏ phân biệt bắt buộc/ưu tiên
-    "abl_mean": ("pair", {**MAIN, "agg": "mean"}),                         # max -> mean
-    "abl_noattn": ("pair", {**MAIN, "attn": False}),                       # attention -> trọng số đều
-    "abl_bce": ("bce", MAIN),                                              # loss xếp hạng -> BCE theo nhãn
-    "abl_noskip": ("pair", {**MAIN, "skip": False}),                       # bỏ đường tắt cosine
-    "abl_L1": ("pair", {**MAIN, "layers": 1}),                             # thêm 1/2 lớp truyền tin GATv2 (GNN thật sự)
-    "abl_L2": ("pair", {**MAIN, "layers": 2}),
+    "main": (LOSS, MAIN),
+    "abl_L0": (LOSS, {**MAIN, "layers": 0}),                             # bỏ truyền tin (0 lớp GATv2)
+    "abl_L2": (LOSS, {**MAIN, "layers": 2}),                             # 2 lớp GATv2
+    "abl_uniform": (LOSS, {**MAIN, "attn": False}),                      # attention -> trọng số đều
+    "abl_noord": ("pair", MAIN),                                         # bỏ loss theo mức (chỉ RankNet)
+    "abl_bce": ("bce", MAIN),                                            # loss -> BCE theo nhãn
+    "abl_nospec": (LOSS, {**MAIN, "spec_feat": False, "spec": False}),   # bỏ hẳn cấp độ/số năm (đặc trưng + phạt)
+    "abl_nopen": (LOSS, {**MAIN, "spec": False}),                        # chỉ bỏ phần phạt đơn điệu
+    "abl_noreq": (LOSS, {**MAIN, "use_req": False}),                     # bỏ phân biệt bắt buộc/ưu tiên
+    "abl_mean": (LOSS, {**MAIN, "agg": "mean"}),                         # max -> mean
+    "abl_noskip": (LOSS, {**MAIN, "skip": False}),                       # bỏ đường tắt cosine
 }
 
 
@@ -89,6 +93,32 @@ def pair_loss(score, b, key="jd_id"):
     return (F.softplus(-(score[:, None] - score[None, :]))[mask] * diff[mask]).sum() / diff[mask].sum()
 
 
+def ord_loss(score, b):
+    """Thành phần theo MỨC: logit tích lũy với ngưỡng cố định linspace(-1, 1) (2 ngưỡng cho 3 mức), BCE cho từng câu hỏi "mức > k?".
+    Ép điểm của mọi JD về cùng một thang, để 2 ngưỡng cố định phân mức được (RankNet chỉ so CV trong cùng JD)."""
+    g = (b.y * config.NUM_GRADES).round()
+    cut = torch.linspace(-1, 1, config.NUM_GRADES)
+    tgt = (g[:, None] > torch.arange(config.NUM_GRADES)[None, :]).float()
+    return F.binary_cross_entropy_with_logits(score[:, None] - cut[None, :], tgt)
+
+
+def make_loss(kind, key="jd_id"):
+    """'pair' = RankNet; 'bce' = BCE theo nhãn mềm; 'pairord:<λ>' = RankNet + λ · ord_loss."""
+    if kind == "pair":
+        return lambda m_, b: pair_loss(m_(b), b, key)
+    if kind == "bce":
+        return lambda m_, b: F.binary_cross_entropy_with_logits(m_(b), b.y)
+    lam = float(kind.split(":")[1])
+
+    def f(m_, b):
+        s = m_(b)
+        return pair_loss(s, b, key) + lam * ord_loss(s, b)
+    return f
+
+
+assert abs(ord_loss(torch.tensor([-5.0, 0.0, 5.0]), type("B", (), {"y": torch.tensor([0.0, 0.5, 1.0])})()).item() - 0.1113) < 1e-3   # tính tay: (2·sp(-4) + 2·sp(-6) + 2·sp(-1)) / 6
+
+
 def jd_batches(L, k, shuffle, rng=None, key="jd_id"):
     """Gom đồ thị theo truy vấn (key) rồi ghép k truy vấn một batch, để loss xếp hạng có đủ cặp cùng truy vấn."""
     by = {}
@@ -127,7 +157,7 @@ def run(train, val, name, seed, dims, key="jd_id"):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     m = ReqGNN(dims, **kw)
-    lossf = (lambda m_, b: pair_loss(m_(b), b, key)) if loss_kind == "pair" else (lambda m_, b: F.binary_cross_entropy_with_logits(m_(b), b.y))
+    lossf = make_loss(loss_kind, key)
     vb = jd_batches(val, 16, False, key=key)
     opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=1e-4)
     best, bad, state = 1e9, 0, None

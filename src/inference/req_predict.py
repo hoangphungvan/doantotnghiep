@@ -59,7 +59,7 @@ def explain(g, jd, cv, w, c, s):
         gaps.append(f"thiếu khoảng {gap[1] * YEAR_SCALE:.0f} năm kinh nghiệm")
     met = [x for x in reqs if x["met"]]
     must = [x for x in reqs if x["required"]]
-    miss = [x["requirement"] for x in sorted(reqs, key=lambda x: -x["weight"]) if not x["met"]][:3]
+    miss = [x["requirement"] for x in sorted(reqs, key=lambda x: (not x["required"], -x["weight"])) if not x["met"]][:3]   # bắt buộc trước
     summary = (f"Đáp ứng {len(met)}/{len(reqs)} yêu cầu ({sum(x['met'] for x in must)}/{len(must)} yêu cầu bắt buộc)."
                + (f" Chưa đáp ứng: {', '.join(miss)}." if miss else "") + (f" Ngoài ra {'; '.join(gaps)}." if gaps else ""))
     return {"summary": summary, "requirements": reqs, "gaps": gaps}

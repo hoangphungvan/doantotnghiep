@@ -11,6 +11,9 @@ import argparse
 import os
 import sys
 
+# Chạy trên CPU: trên GPU, từ fold thứ hai đồ thị bị trộn CPU/GPU khi gộp batch (lỗi trên Kaggle); mô hình nhỏ nên CPU đủ nhanh
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
 import numpy as np
 import pandas as pd
 import torch

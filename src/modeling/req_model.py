@@ -17,7 +17,7 @@ def mlp(i, h, o):
 
 class ReqGNN(nn.Module):
     def __init__(self, dims, hidden=64, layers=2, agg="max", attn=True, spec=True, skip=False, spec_feat=False, use_req=True):
-        """layers: số lớp truyền tin GATv2 (mô hình chính: 0). spec_feat: nối đặc trưng cấp độ/số năm của JD vào mỗi yêu cầu, của CV vào mỗi mục."""
+        """layers: số lớp truyền tin GATv2 (mô hình chính: 1). spec_feat: nối đặc trưng cấp độ/số năm của JD vào mỗi yêu cầu, của CV vào mỗi mục."""
         super().__init__()
         self.agg, self.attn, self.spec, self.skip, self.H, self.spec_feat, self.use_req = agg, attn, spec, skip, hidden, spec_feat, use_req
         if spec_feat:
