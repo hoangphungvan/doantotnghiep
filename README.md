@@ -1,50 +1,86 @@
-# Đánh giá mức phù hợp CV – JD bằng đồ thị mức yêu cầu
+# Xây dựng hệ thống tuyển dụng thông minh dựa trên mô hình lai Semantic Embedding và Graph Neural Networks — phần AI
 
-Đầu vào: một cặp (JD, CV). Đầu ra: **điểm**, **mức phù hợp** (0 Không phù hợp / 1 Có tiềm năng / 2 Phù hợp, giống nhãn của bộ dữ liệu) và **lời giải thích** theo từng yêu cầu của JD. Xếp hạng nhiều CV cho một JD = sắp xếp điểm của từng cặp; thêm CV mới chỉ cần chấm cặp mới.
+Repo này là **phần AI** của đồ án tốt nghiệp: chấm mức phù hợp giữa một CV và một JD, kèm lời giải thích.
+Backend và giao diện nằm ở repo riêng của nhóm. Backend gọi dịch vụ AI qua HTTP (`docs/api.md`).
 
-## Pipeline
+- **Đầu vào:** một cặp (JD, CV), tệp PDF / DOCX / TXT.
+- **Đầu ra:** **điểm** (số thực, càng cao càng phù hợp), **mức phù hợp** (0 Không phù hợp / 1 Có tiềm năng / 2 Phù hợp) và **lời giải thích** theo từng yêu cầu của JD (đã/chưa đáp ứng, mục nào trong CV là bằng chứng, thiếu cấp độ/số năm).
+- Xếp hạng nhiều CV cho một JD = sắp xếp điểm của từng cặp; thêm CV mới chỉ cần chấm cặp mới.
 
-1. **Trích xuất** (LLM Gemini, có cache): JD → danh sách yêu cầu (loại, bắt buộc/ưu tiên, số năm), cấp độ, tổng số năm; CV → danh sách mục ứng viên có. `src/extraction/requirement_extractor.py`
-2. **Biểu diễn**: mỗi mục mã hóa bằng BGE-M3; đồ thị mỗi cặp nối yêu cầu JD với top-3 mục CV cùng loại. `src/representation/req_graph.py`
-3. **Mô hình** (`src/modeling/req_model.py`): điểm cạnh (cosine + MLP) → max theo yêu cầu → trọng số attention → điểm cặp, trừ phạt khi cấp độ/số năm thấp hơn JD. Huấn luyện RankNet theo JD (`src/modeling/train_req.py`).
-4. **Đầu ra** (`src/inference/req_predict.py`): điểm → mức phù hợp qua 2 ngưỡng cố định chọn trên validation; lời giải thích = yêu cầu đã/chưa đáp ứng, mục CV làm bằng chứng, khoảng thiếu cấp độ/số năm.
+## Cách hoạt động
 
-## Dữ liệu
+```
+tệp JD, CV ─► đọc văn bản ─► LLM Gemini trích xuất ─► BGE-M3 mã hóa ─► đồ thị mức yêu cầu ─► GNN ─► điểm ─► 2 ngưỡng ─► mức + lời giải thích
+```
 
-| Bộ | Dùng để | Ở đâu |
+| Bước | Làm gì | Mã nguồn |
 |---|---|---|
-| resume-job-description-fit (7.993 cặp, nhãn No/Potential/Good Fit) | Bộ chính: huấn luyện và đánh giá, 5 fold chia theo JD | HuggingFace `cnamuangtoun/resume-job-description-fit` → `data/raw/cnamuangtoun/` |
-| Vanetik–Kogan (30 CV × 5 vị trí, 2 người xếp hạng) | Kiểm thử ngoài | GitHub `NataliaVanetik/vacancy-resume-matching-dataset` |
-| Djinni (CV thật tiếng Anh), snehaanbhawal | Kiểm thử thiên kiến theo tên (thiết kế Wilson & Caliskan) | HuggingFace `lang-uk/...`, Kaggle |
+| Trích xuất | JD → danh sách yêu cầu (loại, bắt buộc/ưu tiên, số năm), cấp độ, tổng số năm; CV → các mục ứng viên có. Kết quả lưu cache, mỗi văn bản chỉ gọi LLM một lần | `src/extraction/requirement_extractor.py` |
+| Biểu diễn | Mỗi yêu cầu/mục mã hóa bằng BGE-M3 (1024 chiều). Đồ thị dị thể: mỗi yêu cầu JD nối với 3 mục CV cùng loại gần nhất (cosine); 4 nút cấp độ/số năm | `src/representation/req_graph.py` |
+| Mô hình | 1 lớp GATv2 có cổng → điểm cạnh → độ phủ của từng yêu cầu → trọng số attention → điểm cặp, trừ phạt khi CV thiếu cấp độ/số năm | `src/modeling/req_model.py` |
+| Huấn luyện | RankNet theo JD + thành phần theo mức; 5 fold chia theo JD, dừng sớm trên validation | `src/modeling/train_req.py` |
+| Phân mức, giải thích | 2 ngưỡng cố định chọn trên validation (tối đa macro-F1); lời giải thích lấy từ trọng số và điểm cạnh của chính mô hình | `src/evaluation/calibrate_thresholds.py`, `src/inference/req_predict.py` |
+| Dịch vụ | FastAPI + PostgreSQL/pgvector; JD/CV đã xử lý được dùng lại, không gọi LLM lại | `src/service/app.py`, `src/service/db.py` |
 
-Kết quả trích xuất LLM và LLM chấm điểm đã có trong `data/cache/` nên chạy thực nghiệm không cần khóa API.
+## Kết quả (resume-job-description-fit, 143 JD đánh giá, 5 seed × 5 fold chia theo JD)
+
+| Phương pháp | NDCG@10 |
+|---|---|
+| **Mô hình chính (đồ thị mức yêu cầu)** | **0,800 ± 0,014** |
+| Phương pháp nền cũ: GCN 14 nút / Hybrid | 0,806 / 0,804 |
+| BiLSTM siamese / ConFit | 0,779 / 0,767 |
+| LLM chấm điểm (Gemini Flash-Lite) / SBERT BGE-M3 | 0,755 / 0,754 |
+| BM25 / TF-IDF / MaxSim / Cross-encoder | 0,744 / 0,740 / 0,734 / 0,706 |
+
+Mô hình chính hơn có ý nghĩa thống kê các phương pháp không học (MaxSim, SBERT, cross-encoder, LLM, BM25, TF-IDF; bootstrap ghép cặp, hiệu chỉnh Holm) và **tương đương** phương pháp nền cũ (khác biệt không có ý nghĩa), nhưng thêm được lời giải thích theo từng yêu cầu. Phân mức 3 mức: độ chính xác 0,491, QWK 0,320, macro-F1 0,440. Chi tiết: báo cáo, Chương 2.
 
 ## Chạy
 
-Thực nghiệm đầy đủ chạy trên Kaggle: `notebooks/kaggle_rjf.ipynb` (một ô cho mỗi khối của pipeline). Trên máy:
+### Trên Kaggle (khuyên dùng)
+`notebooks/kaggle_rjf.ipynb`: toàn bộ thực nghiệm (mô hình chính, baseline, ablation, kiểm thử ngoài), mỗi khối một ô; tự tải dữ liệu từ Hugging Face. Bật Internet; khóa Gemini (nếu cần gọi LLM) đặt trong *Add-ons → Secrets* với tên `LLM_API_KEY`.
 
+### Trên máy
 ```bash
 pip install -r requirements.txt
-python -X utf8 src/modeling/train_req.py --seeds 5          # mô hình chính, 5 seed × 5 fold -> report/results/rjf_req.csv
-python -X utf8 src/modeling/train_req.py --final            # mô hình dùng để chấm cặp mới -> models/req_model.pt
+# dữ liệu: tải https://huggingface.co/datasets/cnamuangtoun/resume-job-description-fit vào data/raw/cnamuangtoun/
+python -X utf8 src/modeling/train_req.py --seeds 5     # 5 seed × 5 fold -> report/results/rjf_req.csv
+python -X utf8 src/modeling/train_req.py --final       # mô hình chấm cặp mới -> models/req_model.pt
 python -X utf8 src/inference/req_predict.py examples/jd_example.txt examples/cv_example.txt
-python -X utf8 experiments/eval_main.py                      # bảng kết quả và kiểm định (sau khi có điểm các baseline)
+python -X utf8 experiments/eval_main.py                 # bảng kết quả và kiểm định (cần điểm các baseline)
 ```
+- Kết quả trích xuất LLM của bộ dữ liệu đã có trong `data/cache/req_cache.json`, nên huấn luyện và đánh giá **không cần khóa API**. Vector BGE-M3 tự tính lại ở lần chạy đầu (vài phút trên GPU) rồi lưu vào `data/cache/`.
+- `models/req_model.pt` không nằm trong repo: tạo bằng lệnh `--final` ở trên.
+- Gọi LLM cho văn bản mới cần tệp `.env`: `LLM_API_KEY=<khóa Gemini>` (không commit tệp này).
 
-Gọi LLM (cần `.env` với `LLM_API_KEY=<khóa Gemini>`): `src/data_collection/extract_rjf.py` (trích xuất cho bộ chính; `--old` cho phương pháp nền cũ).
+### Dịch vụ AI cho backend
+```bash
+docker compose up -d db                                  # PostgreSQL 17 + pgvector
+uvicorn src.service.app:app --port 8000                  # cần models/req_model.pt và .env
+```
+API: `POST /score` (chấm một cặp từ tệp gốc), `GET /jd/{jd_id}/ranking` (xếp hạng CV đã chấm của một JD), `GET /health`. Mô tả đầy đủ và ví dụ: `docs/api.md`; tài liệu tương tác: `http://localhost:8000/docs`.
+
+## Dữ liệu
+
+| Bộ | Dùng để | Nguồn |
+|---|---|---|
+| resume-job-description-fit (7.993 cặp, nhãn No / Potential / Good Fit) | Bộ chính: huấn luyện và đánh giá | Hugging Face `cnamuangtoun/resume-job-description-fit` |
+| Vanetik–Kogan (30 CV × 5 vị trí, 2 người xếp hạng) | Kiểm thử ngoài | GitHub `NataliaVanetik/vacancy-resume-matching-dataset` |
+| Djinni, snehaanbhawal | Kiểm thử thiên kiến theo tên ứng viên | Hugging Face `lang-uk/...`, Kaggle |
 
 ## Cấu trúc
 
 ```
-config.py
-src/data_collection/   rjf.py (nạp cặp và nhãn), extract_rjf.py (gọi LLM trích xuất)
-src/extraction/        trích xuất mức yêu cầu (mới) và 6 nhóm thực thể (phương pháp nền cũ)
+config.py              cấu hình chung (mô hình LLM, nhãn 3 mức, thư mục)
+src/data_collection/   rjf.py (nạp cặp và nhãn), extract_rjf.py (gọi LLM trích xuất hàng loạt)
+src/extraction/        requirement_extractor.py (mô hình chính); entity_extractor.py (gọi LLM; 6 nhóm thực thể của phương pháp nền cũ)
 src/representation/    req_graph.py (đồ thị mức yêu cầu); embedding_generator.py, graph_builder.py (đồ thị 14 nút cũ)
-src/modeling/          req_model.py, train_req.py (mô hình chính); train_old.py (GCN 14 nút + Hybrid);
+src/modeling/          req_model.py, train_req.py (mô hình chính); train_old.py (GCN 14 nút, Hybrid);
                        train_confit.py, train_bilstm.py (baseline có huấn luyện); train_vk.py (Vanetik–Kogan)
-src/evaluation/        metrics.py, calibrate_thresholds.py (2 ngưỡng 3 mức), static_baselines.py, stats.py (bootstrap, Holm)
+src/evaluation/        metrics.py, calibrate_thresholds.py, static_baselines.py, stats.py (bootstrap, Holm)
 src/inference/         req_predict.py (chấm một cặp: điểm, mức, lời giải thích)
+src/service/           app.py (FastAPI), db.py (PostgreSQL + pgvector)
 experiments/           baseline cross-encoder / LLM, bảng kết quả, ablation, Vanetik–Kogan, thiên kiến, đánh giá trích xuất và giải thích
+tests/                 kiểm thử (pytest)
+docs/api.md            hợp đồng API với backend
 notebooks/             kaggle_rjf.ipynb
-report/                mã dựng báo cáo và sơ đồ (không commit)
 ```
