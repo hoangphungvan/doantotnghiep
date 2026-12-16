@@ -47,25 +47,13 @@ class Embedder:
         global _model
         miss = sorted({t for t in texts if t not in self.vec})
         if miss:
-            hf_token = os.getenv("HF_TOKEN") or os.getenv("HF_EMBEDDING_TOKEN")
-            if hf_token:
-                if _model is None:
-                    from huggingface_hub import InferenceClient
-                    _model = InferenceClient(provider="hf-inference", api_key=hf_token)
-                v = np.asarray(_model.feature_extraction(miss, model=EMB_MODEL), dtype=np.float32)
-                if v.ndim == 1:
-                    v = v[None, :]
-                v = v / np.clip(np.linalg.norm(v, axis=1, keepdims=True), 1e-12, None)
-            else:
-                if _model is None:
-                    from sentence_transformers import SentenceTransformer
-                    _model = SentenceTransformer(EMB_MODEL)
-                    _model.max_seq_length = 128  # mỗi mục chỉ là cụm từ ngắn
-                v = _model.encode(miss, normalize_embeddings=True, batch_size=64, show_progress_bar=False)
+            if _model is None:
+                from sentence_transformers import SentenceTransformer
+                _model = SentenceTransformer(EMB_MODEL)
+                _model.max_seq_length = 128  # mỗi mục chỉ là cụm từ ngắn
+            v = _model.encode(miss, normalize_embeddings=True, batch_size=64, show_progress_bar=False)
             self.vec.update(zip(miss, v.astype(np.float32)))
-            cache_p = _cache_path()
-            os.makedirs(os.path.dirname(cache_p), exist_ok=True)
-            np.savez(cache_p, keys=np.array(list(self.vec), dtype=object), vecs=np.stack(list(self.vec.values())))
+            np.savez(_cache_path(), keys=np.array(list(self.vec), dtype=object), vecs=np.stack(list(self.vec.values())))
         return np.stack([self.vec[t] for t in texts]) if texts else np.zeros((0, 1024), np.float32)
 
 
