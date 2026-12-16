@@ -72,4 +72,12 @@ assert cl.post("/score", data={"jd_id": "J9", "cv_id": "C1"}).status_code == 404
 assert cl.post("/score", data={"jd_id": "J1", "cv_id": "C3"}, files={"cv_file": ("cv.png", b"x" * 100, "image/png")}).status_code == 415
 assert cl.post("/score", data={"jd_id": "J1", "cv_id": "C3"}, files={"cv_file": f("cv.txt", "ngắn")}).status_code == 422
 assert cl.get("/health").json()["status"] == "ok"
+with psycopg.connect(ADMIN, autocommit=True) as c:                                                     # CSDL ngắt kết nối: dịch vụ tự nối lại
+    c.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'cjm_test'")
+assert len(cl.get("/jd/J1/ranking").json()["ranking"]) == 2
+old, A.db.connect = A.db.connect, lambda: (_ for _ in ()).throw(psycopg.OperationalError("CSDL chưa sẵn sàng"))
+A._state.clear()
+assert TestClient(A.app, raise_server_exceptions=False).get("/health").status_code == 500               # chưa có CSDL: lỗi
+A.db.connect = old
+assert cl.get("/health").json()["status"] == "ok"                                                      # có CSDL lại: chạy bình thường
 print("test_service: OK")

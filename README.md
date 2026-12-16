@@ -26,13 +26,13 @@ tệp JD, CV ─► đọc văn bản ─► LLM Gemini trích xuất ─► BGE
 
 | Phương pháp | NDCG@10 |
 |---|---|
-| **Mô hình chính (đồ thị mức yêu cầu)** | **0,800 ± 0,014** |
-| Phương pháp nền cũ: GCN 14 nút / Hybrid | 0,806 / 0,804 |
+| **Mô hình chính (đồ thị mức yêu cầu)** | **0,795 ± 0,006** |
+| Phương pháp nền cũ: GCN 14 nút / Hybrid | 0,801 / 0,795 |
 | BiLSTM siamese / ConFit | 0,779 / 0,767 |
 | LLM chấm điểm (Gemini Flash-Lite) / SBERT BGE-M3 | 0,755 / 0,754 |
 | BM25 / TF-IDF / MaxSim / Cross-encoder | 0,744 / 0,740 / 0,734 / 0,706 |
 
-Mô hình chính hơn có ý nghĩa thống kê các phương pháp không học (MaxSim, SBERT, cross-encoder, LLM, BM25, TF-IDF; bootstrap ghép cặp, hiệu chỉnh Holm) và **tương đương** phương pháp nền cũ (khác biệt không có ý nghĩa), nhưng thêm được lời giải thích theo từng yêu cầu. Phân mức 3 mức: độ chính xác 0,491, QWK 0,320, macro-F1 0,440. Chi tiết: báo cáo, Chương 2.
+Mô hình chính hơn có ý nghĩa thống kê các phương pháp không học (MaxSim, SBERT, cross-encoder, LLM, BM25, TF-IDF; bootstrap ghép cặp, hiệu chỉnh Holm) và **tương đương** phương pháp nền cũ (khác biệt không có ý nghĩa), nhưng thêm được lời giải thích theo từng yêu cầu. Phân mức 3 mức: độ chính xác 0,492, QWK 0,305, macro-F1 0,434. Chi tiết: báo cáo, Chương 2; mã và kết quả chạy đầy đủ: https://www.kaggle.com/code/phngvnhong/notebook7a8ad0bff4. `models/req_model.pt` (phiên bản `476a8d0bdd0a`) được huấn luyện cùng cấu hình ở một lần chạy trước.
 
 ## Chạy
 
@@ -49,13 +49,18 @@ python -X utf8 src/inference/req_predict.py examples/jd_example.txt examples/cv_
 python -X utf8 experiments/eval_main.py                 # bảng kết quả và kiểm định (cần điểm các baseline)
 ```
 - Kết quả trích xuất LLM của bộ dữ liệu đã có trong `data/cache/req_cache.json`, nên huấn luyện và đánh giá **không cần khóa API**. Vector BGE-M3 tự tính lại ở lần chạy đầu (vài phút trên GPU) rồi lưu vào `data/cache/`.
-- `models/req_model.pt` không nằm trong repo: tạo bằng lệnh `--final` ở trên.
+- `models/req_model.pt` (mô hình dịch vụ AI đang dùng) đã có trong repo; lệnh `--final` ở trên sẽ huấn luyện lại và ghi đè tệp này.
 - Gọi LLM cho văn bản mới cần tệp `.env`: `LLM_API_KEY=<khóa Gemini>` (không commit tệp này).
 
 ### Dịch vụ AI cho backend
 ```bash
 docker compose up -d db                                  # PostgreSQL 17 + pgvector
 uvicorn src.service.app:app --port 8000                  # cần models/req_model.pt và .env
+```
+Hoặc chạy bằng Docker (máy cần khoảng 4 GB RAM trống; ảnh đã gồm BGE-M3):
+```bash
+docker build -t ai-service .
+docker run -d -p 8000:8000 -e LLM_API_KEY=<khóa Gemini> -e DATABASE_URL=postgresql://<user>:<mật khẩu>@<máy chủ>:5432/<csdl> ai-service
 ```
 API: `POST /score` (chấm một cặp từ tệp gốc), `GET /jd/{jd_id}/ranking` (xếp hạng CV đã chấm của một JD), `GET /health`. Mô tả đầy đủ và ví dụ: `docs/api.md`; tài liệu tương tác: `http://localhost:8000/docs`.
 

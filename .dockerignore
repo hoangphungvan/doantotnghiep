@@ -1,0 +1,6 @@
+*
+!requirements-service.txt
+!config.py
+!src
+!models/req_model.pt
+**/__pycache__

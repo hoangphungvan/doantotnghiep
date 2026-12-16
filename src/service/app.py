@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 
+import psycopg
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -39,10 +40,18 @@ def state():
 
 
 def _init_state():
-    _state["scorer"] = Scorer(MODEL)
-    _state["mv"] = hashlib.sha256(open(MODEL, "rb").read()).hexdigest()[:12]
-    _state["emb"] = _state["scorer"].emb
-    _state["db"] = db.connect()
+    c = db.connect()                                       # nối CSDL trước: lỗi thì _state còn rỗng, lần gọi sau thử lại từ đầu
+    sc = Scorer(MODEL)
+    _state.update(scorer=sc, mv=hashlib.sha256(open(MODEL, "rb").read()).hexdigest()[:12], emb=sc.emb, db=c)
+
+
+def conn():
+    """Kết nối CSDL còn sống; nối lại nếu CSDL vừa khởi động lại hoặc đã ngắt kết nối nhàn rỗi. Gọi khi đang giữ _lock."""
+    try:
+        _state["db"].execute("SELECT 1")
+    except psycopg.OperationalError:
+        _state["db"] = db.connect()
+    return _state["db"]
 
 
 def read_file(name, data):
@@ -77,7 +86,7 @@ def load(kind, ext_id, f: UploadFile | None):
     """-> (extracted, {văn bản mục: vector}, xử_lý_mới). Dùng lại bản trong CSDL nếu cùng nội dung và phiên bản."""
     s = state()
     with _lock:
-        old = db.get_doc(s["db"], kind, ext_id)
+        old = db.get_doc(conn(), kind, ext_id)
     if f is None:
         if old is None or old[1] != DOC_VERSION:
             raise HTTPException(404, f"{kind} '{ext_id}' chưa có trong CSDL (hoặc đã đổi phiên bản xử lý): cần gửi kèm tệp")
@@ -91,7 +100,7 @@ def load(kind, ext_id, f: UploadFile | None):
         raise HTTPException(502, f"không trích xuất được {kind} '{ext_id}' (LLM lỗi hoặc văn bản không có nội dung tuyển dụng/ứng viên)")
     vecs = s["emb"].encode([x["text"] for x in ex["items"]])
     with _lock:
-        db.put_doc(s["db"], kind, ext_id, sha, DOC_VERSION, f.filename, ex, vecs)
+        db.put_doc(conn(), kind, ext_id, sha, DOC_VERSION, f.filename, ex, vecs)
     return ex, dict(zip((x["text"] for x in ex["items"]), vecs)), True
 
 
@@ -117,14 +126,14 @@ def score(jd_id: str = Form(...), cv_id: str = Form(...), jd_file: UploadFile | 
     jd, jv, new_jd = load("JD", jd_id, jd_file)
     cv, cvv, new_cv = load("CV", cv_id, cv_file)
     with _lock:
-        hit = None if (new_jd or new_cv) else db.get_score(s["db"], jd_id, cv_id, s["mv"])
+        hit = None if (new_jd or new_cv) else db.get_score(conn(), jd_id, cv_id, s["mv"])
     if hit:
         sc, lv, ex = hit
     else:
         r = s["scorer"].predict(jd, cv, emb=_DictEmb(jv | cvv))
         sc, lv, ex = r["score"], r["level"], r["explanation"]
         with _lock:
-            db.put_score(s["db"], jd_id, cv_id, s["mv"], sc, lv, ex)
+            db.put_score(conn(), jd_id, cv_id, s["mv"], sc, lv, ex)
     return {"jd_id": jd_id, "cv_id": cv_id, "score": round(float(sc), 4), "level": int(lv), "level_name": config.GRADE_LABELS[int(lv)],
             "explanation": ex, "model_version": s["mv"], "cached": hit is not None,
             "reused": {"jd": not new_jd, "cv": not new_cv}}
@@ -134,7 +143,7 @@ def score(jd_id: str = Form(...), cv_id: str = Form(...), jd_file: UploadFile | 
 def jd_ranking(jd_id: str):
     s = state()
     with _lock:
-        rows = db.ranking(s["db"], jd_id, s["mv"])
+        rows = db.ranking(conn(), jd_id, s["mv"])
     return {"jd_id": jd_id, "model_version": s["mv"],
             "ranking": [{"rank": i + 1, "cv_id": c, "score": round(float(sc), 4), "level": int(lv), "level_name": config.GRADE_LABELS[int(lv)], "summary": sm}
                         for i, (c, sc, lv, sm) in enumerate(rows)]}
