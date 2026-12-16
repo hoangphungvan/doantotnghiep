@@ -57,11 +57,11 @@ python -X utf8 experiments/eval_main.py                 # bảng kết quả và
 docker compose up -d db                                  # PostgreSQL 17 + pgvector
 uvicorn src.service.app:app --port 8000                  # cần models/req_model.pt và .env
 ```
-Hoặc chạy bằng Docker (máy cần khoảng 4 GB RAM trống; ảnh đã gồm BGE-M3):
+Trên máy chủ, chạy cả dịch vụ AI và CSDL bằng Docker (khoảng 4 GB RAM; ảnh đã gồm BGE-M3; tự bật lại khi máy khởi động lại). Tạo `.env` có dòng `LLM_API_KEY=<khóa Gemini>`, rồi:
 ```bash
-docker build -t ai-service .
-docker run -d -p 8000:8000 -e LLM_API_KEY=<khóa Gemini> -e DATABASE_URL=postgresql://<user>:<mật khẩu>@<máy chủ>:5432/<csdl> ai-service
+docker compose up -d --build
 ```
+API chưa có xác thực: chỉ mở cổng 8000 cho địa chỉ IP của backend.
 API: `POST /score` (chấm một cặp từ tệp gốc), `GET /jd/{jd_id}/ranking` (xếp hạng CV đã chấm của một JD), `GET /health`. Mô tả đầy đủ và ví dụ: `docs/api.md`; tài liệu tương tác: `http://localhost:8000/docs`.
 
 ## Dữ liệu

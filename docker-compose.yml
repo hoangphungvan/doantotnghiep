@@ -1,14 +1,28 @@
-# CSDL của dịch vụ AI: PostgreSQL 17 + pgvector. Chạy: docker compose up -d db
+# Dịch vụ AI và CSDL của nó (PostgreSQL 17 + pgvector).
+#   Chỉ CSDL (chạy mã trực tiếp trên máy): docker compose up -d db
+#   Máy chủ (cả hai, tự bật lại khi máy khởi động lại): docker compose up -d --build   (cần tệp .env có LLM_API_KEY)
 services:
   db:
     image: pgvector/pgvector:pg17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: cjm
       POSTGRES_PASSWORD: cjm
       POSTGRES_DB: cjm
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"   # chỉ máy này truy cập được, vì mật khẩu CSDL công khai trong repo
     volumes:
       - pgdata:/var/lib/postgresql/data
+  ai:
+    build: .
+    restart: unless-stopped
+    depends_on: [db]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://cjm:cjm@db:5432/cjm
+    ports:
+      - "8000:8000"
 volumes:
   pgdata:
